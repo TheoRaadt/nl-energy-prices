@@ -52,6 +52,9 @@ def _local(tag: str) -> str:
     return tag.split("}", 1)[-1] if "}" in tag else tag
 
 
+RETRY_STATUS = {429, 500, 502, 503, 504, 599}
+
+
 def _get_with_retry(
     url: str,
     params: dict,
@@ -59,27 +62,28 @@ def _get_with_retry(
     retries: int = 3,
     backoff: int = 5,
 ) -> requests.Response:
-    """GET with a longer timeout and retry-with-backoff on read timeouts.
+    """GET with a longer timeout and retry-with-backoff.
 
-    ENTSO-E occasionally takes >20s to respond around publication time;
-    a single slow response shouldn't fail the whole workflow run.
+    Retries on network timeouts/connection errors and on temporary server
+    errors (HTTP 429, 5xx, and the 599 gateway timeout ENTSO-E sometimes
+    returns). ENTSO-E can be slow or flaky around publication time; one bad
+    response shouldn't fail the whole workflow run. After the last attempt
+    the response is returned as-is so the caller reports the real error.
     """
-    last_exc = None
     for attempt in range(1, retries + 1):
         try:
-            return requests.get(url, params=params, timeout=timeout)
-        except requests.exceptions.ReadTimeout as exc:
-            last_exc = exc
+            response = requests.get(url, params=params, timeout=timeout)
+            if response.status_code not in RETRY_STATUS or attempt == retries:
+                return response
+            reason = f"HTTP {response.status_code}"
+        except (requests.exceptions.Timeout, requests.exceptions.ConnectionError) as exc:
             if attempt == retries:
                 raise
-            wait = backoff * attempt
-            print(
-                f"Read timeout (attempt {attempt}/{retries}), retrying in {wait}s...",
-                file=sys.stderr,
-            )
-            time.sleep(wait)
-    # Unreachable, but keeps type-checkers happy.
-    raise last_exc  # type: ignore[misc]
+            reason = type(exc).__name__
+        wait = backoff * attempt
+        print(f"{reason} (attempt {attempt}/{retries}), retrying in {wait}s...", file=sys.stderr)
+        time.sleep(wait)
+    raise RuntimeError("unreachable")
 
 
 def fetch_day_ahead_prices(target_date: date, api_key: str) -> list[dict]:
