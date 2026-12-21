@@ -44,6 +44,12 @@ jobs:
         env:
           ENTSOE_API_KEY: ${{ secrets.ENTSOE_API_KEY }}
         run: python entsoe_prices.py --store
+      - name: Replace Selectra-derived days once ENTSO-E has published them
+        if: ${{ github.event.inputs.backfill_days == '' && github.event.inputs.date == '' }}
+        continue-on-error: true  # best effort; never blocks the commit below
+        env:
+          ENTSOE_API_KEY: ${{ secrets.ENTSOE_API_KEY }}
+        run: python entsoe_prices.py --refresh-derived
       - name: Manual fetch (one specific day, or N days back, from workflow_dispatch input)
         id: backfill
         if: ${{ github.event.inputs.backfill_days != '' || github.event.inputs.date != '' }}

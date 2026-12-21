@@ -358,6 +358,46 @@ def fetch_selectra_fallback(target_date: date) -> list[dict]:
     return prices
 
 
+def refresh_derived_days(api_key: str) -> None:
+    """Replace days stored from the Selectra fallback once ENTSO-E has published them.
+
+    Never fails the run: a day that is still unpublished (or an API hiccup)
+    just keeps its derived values until the next attempt.
+    """
+    conn = sqlite3.connect(DB_PATH)
+    try:
+        _ensure_schema(conn)
+        days = [
+            date.fromisoformat(row[0])
+            for row in conn.execute(
+                "SELECT DISTINCT date FROM entsoe_prices WHERE source = ? ORDER BY date",
+                (SOURCE_SELECTRA,),
+            )
+        ]
+    finally:
+        conn.close()
+
+    if not days:
+        print("No derived days to refresh.")
+        return
+    print(f"Checking {len(days)} derived day(s) at ENTSO-E: {', '.join(str(d) for d in days)}")
+    for i, day in enumerate(days):
+        if i:
+            time.sleep(1)  # be polite to the API between requests
+        try:
+            prices = fetch_day_ahead_prices(day, api_key)
+        except (requests.RequestException, RuntimeError) as exc:
+            print(f"{day}: still derived (ENTSO-E request failed: {exc})", file=sys.stderr)
+            continue
+        # A complete day has at least 23 hourly (or 92 quarter-hourly) prices;
+        # don't replace derived values with a partial publication.
+        if len(prices) < 23:
+            print(f"{day}: still derived (ENTSO-E has {len(prices)} prices)")
+            continue
+        count = store_prices(prices, day, SOURCE_ENTSOE)
+        print(f"{day}: replaced by {count} ENTSO-E prices")
+
+
 def _parse_day(text: str) -> date:
     """Accept YYYY-MM-DD or DD-MM-YYYY."""
     for fmt in ("%Y-%m-%d", "%d-%m-%Y"):
@@ -377,6 +417,7 @@ def main() -> None:
     parser.add_argument("--to-date", type=str, default=None, help="Backfill end date YYYY-MM-DD (inclusive). Use with --from-date.")
     parser.add_argument("--backfill-months", type=int, default=None, help="Backfill the last N months up to yesterday and store them (shortcut for --from-date/--to-date --store).")
     parser.add_argument("--backfill-days", type=int, default=None, help="Backfill the last N days up to yesterday and store them (shortcut for --from-date/--to-date --store).")
+    parser.add_argument("--refresh-derived", action="store_true", help="Re-fetch days that were stored from the Selectra fallback and replace them once ENTSO-E has published them.")
     parser.add_argument("--json", action="store_true", help="Print raw JSON instead of a table.")
     parser.add_argument("--store", action="store_true", help="Store results in entsoe_prices.db (SQLite).")
     parser.add_argument("--api-key", type=str, default=None, help="ENTSO-E security token (default: ENTSOE_API_KEY env var).")
@@ -386,6 +427,10 @@ def main() -> None:
     if not api_key:
         print("No API key. Set ENTSOE_API_KEY or pass --api-key.", file=sys.stderr)
         sys.exit(1)
+
+    if args.refresh_derived:
+        refresh_derived_days(api_key)
+        return
 
     today = datetime.now(tz=AMSTERDAM).date()
 
