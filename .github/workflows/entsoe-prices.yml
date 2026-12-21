@@ -8,7 +8,7 @@ on:
   workflow_dispatch:
     inputs:
       date:
-        description: "Optional: fetch one specific day, YYYY-MM-DD (takes precedence over backfill_days)"
+        description: "Optional: fetch one specific day, YYYY-MM-DD or DD-MM-YYYY (takes precedence over backfill_days)"
         required: false
         type: string
       backfill_days:

@@ -202,9 +202,20 @@ def store_prices(prices: list[dict], target_date: date) -> int:
         conn.close()
 
 
+def _parse_day(text: str) -> date:
+    """Accept YYYY-MM-DD or DD-MM-YYYY."""
+    for fmt in ("%Y-%m-%d", "%d-%m-%Y"):
+        try:
+            return datetime.strptime(text.strip(), fmt).date()
+        except ValueError:
+            pass
+    print(f"Invalid date '{text}'. Use YYYY-MM-DD or DD-MM-YYYY.", file=sys.stderr)
+    sys.exit(1)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Fetch NL day-ahead prices from ENTSO-E.")
-    parser.add_argument("--date", type=str, default=None, help="Target date YYYY-MM-DD (default: today, Europe/Amsterdam).")
+    parser.add_argument("--date", type=str, default=None, help="Target date YYYY-MM-DD or DD-MM-YYYY (default: today, Europe/Amsterdam).")
     parser.add_argument("--tomorrow", action="store_true", help="Fetch tomorrow's prices instead of today's.")
     parser.add_argument("--from-date", type=str, default=None, help="Backfill start date YYYY-MM-DD (inclusive). Use with --to-date.")
     parser.add_argument("--to-date", type=str, default=None, help="Backfill end date YYYY-MM-DD (inclusive). Use with --from-date.")
@@ -309,7 +320,7 @@ def main() -> None:
         return
 
     if args.date:
-        target_date = date.fromisoformat(args.date)
+        target_date = _parse_day(args.date)
     elif args.tomorrow:
         target_date = today + timedelta(days=1)
     else:
