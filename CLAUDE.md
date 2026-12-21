@@ -16,7 +16,6 @@ export ENTSOE_API_KEY="your-token-here"
 python entsoe_prices.py --date 2026-08-08 --store
 python entsoe_prices.py --tomorrow --store      # what the scheduled workflow runs
 python entsoe_prices.py --json                  # print without storing
-python entsoe_prices.py --backfill-days 3 --end-date 2026-08-08   # 3 days up to and including 08-08 (end defaults to yesterday)
 
 # Gas (no API key needed)
 python ttf_prices.py --days 5 --store

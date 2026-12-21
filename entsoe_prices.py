@@ -210,7 +210,6 @@ def main() -> None:
     parser.add_argument("--to-date", type=str, default=None, help="Backfill end date YYYY-MM-DD (inclusive). Use with --from-date.")
     parser.add_argument("--backfill-months", type=int, default=None, help="Backfill the last N months up to yesterday and store them (shortcut for --from-date/--to-date --store).")
     parser.add_argument("--backfill-days", type=int, default=None, help="Backfill the last N days up to yesterday and store them (shortcut for --from-date/--to-date --store).")
-    parser.add_argument("--end-date", type=str, default=None, help="Last day for --backfill-days YYYY-MM-DD (inclusive; default: yesterday).")
     parser.add_argument("--json", action="store_true", help="Print raw JSON instead of a table.")
     parser.add_argument("--store", action="store_true", help="Store results in entsoe_prices.db (SQLite).")
     parser.add_argument("--api-key", type=str, default=None, help="ENTSO-E security token (default: ENTSOE_API_KEY env var).")
@@ -227,9 +226,6 @@ def main() -> None:
     # months/days, up to yesterday, stored automatically (today itself may
     # not be published yet).
     do_store = args.store
-    if args.end_date and args.backfill_days is None:
-        print("--end-date only works together with --backfill-days.", file=sys.stderr)
-        sys.exit(1)
     if args.backfill_months is not None and args.backfill_days is not None:
         print("Use only one of --backfill-months or --backfill-days.", file=sys.stderr)
         sys.exit(1)
@@ -261,11 +257,7 @@ def main() -> None:
         if args.backfill_days <= 0:
             print("--backfill-days must be a positive integer.", file=sys.stderr)
             sys.exit(1)
-        try:
-            end = date.fromisoformat(args.end_date) if args.end_date else today - timedelta(days=1)
-        except ValueError:
-            print("--end-date must be formatted as YYYY-MM-DD.", file=sys.stderr)
-            sys.exit(1)
+        end = today - timedelta(days=1)
         start = end - timedelta(days=args.backfill_days - 1)
         args.from_date = start.isoformat()
         args.to_date = end.isoformat()
