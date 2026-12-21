@@ -16,8 +16,11 @@ Usage:
 """
 
 import argparse
+import html as htmllib
 import os
+import re
 import sqlite3
+import statistics
 import sys
 import time
 from datetime import date, datetime, timedelta
@@ -41,9 +44,21 @@ CREATE TABLE IF NOT EXISTS entsoe_prices (
     timestamp_utc TEXT NOT NULL,
     price_eur_per_mwh REAL NOT NULL,
     fetched_at TEXT NOT NULL,
+    source TEXT NOT NULL DEFAULT 'ENTSO-E',
     PRIMARY KEY (date, hour, minute)
 );
 """
+
+# Fallback for days ENTSO-E has no data for. Selectra publishes hourly all-in
+# consumer prices per day: spot/1000 + purchase margin + energy tax, times 21%
+# VAT. The margin + tax part is a constant, which we calibrate on recent days
+# where we do have ENTSO-E prices, and then subtract again.
+SOURCE_ENTSOE = "ENTSO-E"
+SOURCE_SELECTRA = "Selectra (afgeleid)"
+SELECTRA_URL = "https://selectra.nl/energie/nieuws/stroomprijs-per-uur-{day}"
+VAT_FACTOR = 1.21
+CALIBRATION_DAYS = 3        # how many previous days to calibrate on
+CALIBRATION_MAX_SD = 0.5    # EUR/MWh; observed spread is ~0.03
 
 
 # ENTSO-E's XML uses a namespace that changes with schema version;
@@ -61,6 +76,7 @@ def _get_with_retry(
     timeout: int = 30,
     retries: int = 3,
     backoff: int = 5,
+    headers: dict | None = None,
 ) -> requests.Response:
     """GET with a longer timeout and retry-with-backoff.
 
@@ -72,7 +88,7 @@ def _get_with_retry(
     """
     for attempt in range(1, retries + 1):
         try:
-            response = requests.get(url, params=params, timeout=timeout)
+            response = requests.get(url, params=params, timeout=timeout, headers=headers)
             if response.status_code not in RETRY_STATUS or attempt == retries:
                 return response
             reason = f"HTTP {response.status_code}"
@@ -173,10 +189,18 @@ def fetch_day_ahead_prices(target_date: date, api_key: str) -> list[dict]:
     return results
 
 
-def store_prices(prices: list[dict], target_date: date) -> int:
+def _ensure_schema(conn: sqlite3.Connection) -> None:
+    """Create the table, and add the `source` column to databases from before it existed."""
+    conn.execute(SCHEMA)
+    columns = [row[1] for row in conn.execute("PRAGMA table_info(entsoe_prices)")]
+    if "source" not in columns:
+        conn.execute("ALTER TABLE entsoe_prices ADD COLUMN source TEXT NOT NULL DEFAULT 'ENTSO-E'")
+
+
+def store_prices(prices: list[dict], target_date: date, source: str = SOURCE_ENTSOE) -> int:
     conn = sqlite3.connect(DB_PATH)
     try:
-        conn.execute(SCHEMA)
+        _ensure_schema(conn)
         fetched_at = datetime.now(tz=AMSTERDAM).isoformat()
         rows = [
             (
@@ -186,17 +210,19 @@ def store_prices(prices: list[dict], target_date: date) -> int:
                 p["timestamp_utc"],
                 p["price_eur_per_mwh"],
                 fetched_at,
+                source,
             )
             for p in prices
         ]
         conn.executemany(
             """
-            INSERT INTO entsoe_prices (date, hour, minute, timestamp_utc, price_eur_per_mwh, fetched_at)
-            VALUES (?, ?, ?, ?, ?, ?)
+            INSERT INTO entsoe_prices (date, hour, minute, timestamp_utc, price_eur_per_mwh, fetched_at, source)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(date, hour, minute) DO UPDATE SET
                 price_eur_per_mwh = excluded.price_eur_per_mwh,
                 timestamp_utc = excluded.timestamp_utc,
-                fetched_at = excluded.fetched_at
+                fetched_at = excluded.fetched_at,
+                source = excluded.source
             """,
             rows,
         )
@@ -204,6 +230,114 @@ def store_prices(prices: list[dict], target_date: date) -> int:
         return len(rows)
     finally:
         conn.close()
+
+
+def _parse_selectra_hours(page: str) -> list[float] | None:
+    """Return the 24 hourly all-in prices (EUR/kWh) from a Selectra day page, or None."""
+    text = re.sub(r"(?is)<(script|style).*?</\1>", " ", page)
+    text = htmllib.unescape(re.sub(r"<[^>]+>", " ", text))
+    text = text.replace("\xa0", " ")
+    pattern = re.compile(
+        r"(?<!\d)(\d{1,2})(?::00)?\s*[\u2013\u2014-]\s*(\d{1,2})(?::00)?[\s|:\u20ac]*(\d+[.,]\d+)(?!\d)"
+    )
+    found: dict[int, float] = {}
+    for m in pattern.finditer(text):
+        start, end = int(m.group(1)), int(m.group(2))
+        if end != start + 1 or not 0 <= start <= 23 or start in found:
+            continue
+        found[start] = float(m.group(3).replace(",", "."))
+    if sorted(found) != list(range(24)):
+        return None
+    values = [found[h] for h in range(24)]
+    if not all(0.0 < v < 3.0 for v in values):
+        return None
+    return values
+
+
+def _selectra_day(day: date) -> list[float] | None:
+    url = SELECTRA_URL.format(day=day.isoformat())
+    try:
+        response = _get_with_retry(
+            url, {}, timeout=30, retries=2, backoff=3,
+            headers={"User-Agent": "Mozilla/5.0 (nl-energy-prices fallback)"},
+        )
+    except requests.RequestException as exc:
+        print(f"Selectra {day}: request failed ({exc})", file=sys.stderr)
+        return None
+    if response.status_code != 200:
+        print(f"Selectra {day}: HTTP {response.status_code}", file=sys.stderr)
+        return None
+    return _parse_selectra_hours(response.text)
+
+
+def _db_hourly_means(day: date) -> dict[int, float] | None:
+    """Hourly mean ENTSO-E price per local hour for a full 24-hour day, or None."""
+    conn = sqlite3.connect(DB_PATH)
+    try:
+        _ensure_schema(conn)
+        rows = conn.execute(
+            "SELECT hour, AVG(price_eur_per_mwh) FROM entsoe_prices "
+            "WHERE date = ? AND source = ? GROUP BY hour",
+            (day.isoformat(), SOURCE_ENTSOE),
+        ).fetchall()
+    finally:
+        conn.close()
+    means = {hour: price for hour, price in rows}
+    return means if sorted(means) == list(range(24)) else None
+
+
+def _day_hours(day: date) -> int:
+    start = datetime.combine(day, datetime.min.time(), tzinfo=AMSTERDAM)
+    return int((start + timedelta(days=1)).astimezone(UTC).timestamp() - start.astimezone(UTC).timestamp()) // 3600
+
+
+def fetch_selectra_fallback(target_date: date) -> list[dict]:
+    """Derive hourly day-ahead prices for a day ENTSO-E has no data for.
+
+    Returns [] (and says why on stderr) when anything looks off, so a bad
+    guess is never stored.
+    """
+    if _day_hours(target_date) != 24:
+        print(f"{target_date}: fallback skipped (day with a clock change)", file=sys.stderr)
+        return []
+    target = _selectra_day(target_date)
+    if target is None:
+        print(f"{target_date}: fallback found no hourly prices at Selectra", file=sys.stderr)
+        return []
+
+    residuals: list[float] = []
+    for back in range(1, CALIBRATION_DAYS + 1):
+        day = target_date - timedelta(days=back)
+        means = _db_hourly_means(day)
+        selectra = _selectra_day(day) if means else None
+        if means and selectra:
+            residuals += [selectra[h] / VAT_FACTOR * 1000 - means[h] for h in range(24)]
+        if len(residuals) >= 24 * 2:
+            break
+    if len(residuals) < 24:
+        print(f"{target_date}: fallback cannot be calibrated (no recent full ENTSO-E day)", file=sys.stderr)
+        return []
+    spread = statistics.pstdev(residuals)
+    if spread > CALIBRATION_MAX_SD:
+        print(f"{target_date}: fallback rejected (calibration spread {spread:.2f} EUR/MWh)", file=sys.stderr)
+        return []
+    offset = statistics.median(residuals)
+
+    prices = []
+    for hour in range(24):
+        start_local = datetime.combine(target_date, datetime.min.time(), tzinfo=AMSTERDAM) + timedelta(hours=hour)
+        prices.append({
+            "hour": hour,
+            "minute": 0,
+            "timestamp_utc": start_local.astimezone(UTC).isoformat(),
+            "price_eur_per_mwh": round(target[hour] / VAT_FACTOR * 1000 - offset, 2),
+        })
+    print(
+        f"{target_date}: derived from Selectra (offset {offset:.2f} EUR/MWh, "
+        f"calibration spread {spread:.2f}, {len(residuals)} hours)",
+        file=sys.stderr,
+    )
+    return prices
 
 
 def _parse_day(text: str) -> date:
@@ -301,17 +435,25 @@ def main() -> None:
                 day += timedelta(days=1)
                 continue
 
+            source = SOURCE_ENTSOE
+            if not prices and day < today:
+                # A day in the past that ENTSO-E has no data for: try the fallback.
+                prices = fetch_selectra_fallback(day)
+                source = SOURCE_SELECTRA
+
             if not prices:
                 print(f"{day}: no prices returned (not published, or wrong domain/token)", file=sys.stderr)
                 failures.append(day)
                 day += timedelta(days=1)
                 continue
 
+            if source != SOURCE_ENTSOE:
+                print(f"::warning::{day}: no ENTSO-E data, stored values derived from Selectra")
             if do_store:
-                count = store_prices(prices, day)
-                print(f"{day}: stored {count} hourly prices")
+                count = store_prices(prices, day, source)
+                print(f"{day}: stored {count} hourly prices ({source})")
             else:
-                print(f"{day}: fetched {len(prices)} hourly prices (pass --store to save)")
+                print(f"{day}: fetched {len(prices)} hourly prices from {source} (pass --store to save)")
 
             day += timedelta(days=1)
             if day <= end:
@@ -339,6 +481,14 @@ def main() -> None:
         print(str(exc), file=sys.stderr)
         sys.exit(1)
 
+    source = SOURCE_ENTSOE
+    if not prices and target_date < today:
+        # A day in the past that ENTSO-E has no data for: try the fallback.
+        prices = fetch_selectra_fallback(target_date)
+        source = SOURCE_SELECTRA
+        if prices:
+            print(f"::warning::{target_date}: no ENTSO-E data, values derived from Selectra")
+
     if not prices:
         print(f"No prices returned for {target_date} (not yet published, or wrong domain/token).", file=sys.stderr)
         sys.exit(1)
@@ -353,8 +503,8 @@ def main() -> None:
             print(f"  {p['hour']:02d}:{p.get('minute', 0):02d}  {p['price_eur_per_mwh']:8.2f} EUR/MWh  ({eur_per_kwh:.5f} EUR/kWh)")
 
     if args.store:
-        count = store_prices(prices, target_date)
-        print(f"Stored {count} hourly prices for {target_date} in {DB_PATH}")
+        count = store_prices(prices, target_date, source)
+        print(f"Stored {count} prices for {target_date} in {DB_PATH} (source: {source})")
 
 
 if __name__ == "__main__":
