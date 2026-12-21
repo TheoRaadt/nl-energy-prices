@@ -7,8 +7,12 @@ on:
     - cron: "30 13 * * *"
   workflow_dispatch:
     inputs:
+      date:
+        description: "Optional: fetch one specific day, YYYY-MM-DD or DD-MM-YYYY (takes precedence over backfill_days)"
+        required: false
+        type: string
       backfill_days:
-        description: "Optional: backfill the last N days instead of the normal today/tomorrow fetch (leave empty for normal run)"
+        description: "Optional: backfill the last N days up to yesterday instead of the normal today/tomorrow fetch (leave both fields empty for normal run)"
         required: false
         type: string
 permissions:
@@ -27,12 +31,12 @@ jobs:
       - name: Install dependencies
         run: pip install requests
       - name: Fetch tomorrow's prices
-        if: ${{ github.event.inputs.backfill_days == '' }}
+        if: ${{ github.event.inputs.backfill_days == '' && github.event.inputs.date == '' }}
         env:
           ENTSOE_API_KEY: ${{ secrets.ENTSOE_API_KEY }}
         run: python entsoe_prices.py --tomorrow --store
       - name: Fetch today's prices too (backfill in case tomorrow wasn't published yet)
-        if: ${{ github.event.inputs.backfill_days == '' }}
+        if: ${{ github.event.inputs.backfill_days == '' && github.event.inputs.date == '' }}
         continue-on-error: true  # this is just a safety net; today's data is usually
                                   # already stored from a previous run, so a failure
                                   # here (e.g. a transient empty response) must not
@@ -40,11 +44,23 @@ jobs:
         env:
           ENTSOE_API_KEY: ${{ secrets.ENTSOE_API_KEY }}
         run: python entsoe_prices.py --store
-      - name: Manual backfill (N days, from workflow_dispatch input)
-        if: ${{ github.event.inputs.backfill_days != '' }}
+      - name: Manual fetch (one specific day, or N days back, from workflow_dispatch input)
+        id: backfill
+        if: ${{ github.event.inputs.backfill_days != '' || github.event.inputs.date != '' }}
+        # Days that are not published yet make the script exit 1, but the days
+        # that were fetched are already stored. Keep going so they get
+        # committed; the last step fails the run again if this step failed.
+        continue-on-error: true
         env:
           ENTSOE_API_KEY: ${{ secrets.ENTSOE_API_KEY }}
-        run: python entsoe_prices.py --backfill-days ${{ github.event.inputs.backfill_days }}
+          INPUT_DATE: ${{ github.event.inputs.date }}
+          INPUT_DAYS: ${{ github.event.inputs.backfill_days }}
+        run: |
+          if [ -n "$INPUT_DATE" ]; then
+            python entsoe_prices.py --date "$INPUT_DATE" --store
+          else
+            python entsoe_prices.py --backfill-days "$INPUT_DAYS"
+          fi
       - name: Export prices to CSV
         run: |
           python - <<'PY'
@@ -95,4 +111,9 @@ jobs:
             sleep $((attempt * 3))
           done
           echo "Failed to push after multiple attempts."
+          exit 1
+      - name: Fail the run if the backfill had missing days
+        if: ${{ steps.backfill.outcome == 'failure' }}
+        run: |
+          echo "Backfill step reported missing days (see its log). Fetched days were committed."
           exit 1
