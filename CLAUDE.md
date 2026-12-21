@@ -44,4 +44,6 @@ There are no tests, linter, or build step in this repo.
 - The `.db` files and `docs/data/*.json` must stay in sync in the same commit, since the dashboard has no other way to get updated data — if you edit fetch/export logic, regenerate and commit both.
 - Both workflows `git add` and commit *both* JSON files even though each only regenerates its own db, since `export_data.py` rewrites both files every run.
 
+**Fallback for missing days:** if ENTSO-E has no data for a day in the past, `entsoe_prices.py` derives hourly prices from Selectra's all-in consumer prices (`selectra.nl/energie/nieuws/stroomprijs-per-uur-YYYY-MM-DD`): `spot = all_in / 1.21 * 1000 - offset`, where the offset (purchase margin + energy tax, ~106 EUR/MWh) is calibrated on the last days that do have ENTSO-E data. It refuses to store anything if calibration is missing or noisy, skips days with a clock change, and never applies to today/tomorrow. Those rows (one per hour, minute 0) carry `source = 'Selectra (afgeleid)'` in the `source` column (default `ENTSO-E`); a later ENTSO-E fetch of that day overwrites them.
+
 Timezone handling: fetch scripts operate in `Europe/Amsterdam` for date semantics (ENTSO-E "day-ahead" days are Amsterdam-local days) but store/compare timestamps in UTC internally — see `AMSTERDAM`/`UTC` constants in `entsoe_prices.py`.
