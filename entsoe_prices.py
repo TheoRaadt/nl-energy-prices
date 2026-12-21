@@ -232,13 +232,19 @@ def store_prices(prices: list[dict], target_date: date, source: str = SOURCE_ENT
         conn.close()
 
 
-def _parse_selectra_hours(page: str) -> list[float] | None:
-    """Return the 24 hourly all-in prices (EUR/kWh) from a Selectra day page, or None."""
+def _selectra_text(page: str) -> str:
     text = re.sub(r"(?is)<(script|style).*?</\1>", " ", page)
     text = htmllib.unescape(re.sub(r"<[^>]+>", " ", text))
-    text = text.replace("\xa0", " ")
+    return re.sub(r"\s+", " ", text.replace("\xa0", " "))
+
+
+def _parse_selectra_hours(page: str) -> list[float] | None:
+    """Return the 24 hourly all-in prices (EUR/kWh) from a Selectra day page, or None."""
+    text = _selectra_text(page)
+    # "00-01 0,2585", "00:00 - 01:00 Nu \u20ac 0,2585/kWh", "00u - 01u 0,2585 \u20ac", ...
     pattern = re.compile(
-        r"(?<!\d)(\d{1,2})(?::00)?\s*[\u2013\u2014-]\s*(\d{1,2})(?::00)?[\s|:\u20ac]*(\d+[.,]\d+)(?!\d)"
+        r"(?<!\d)(\d{1,2})(?::00)?\s*u?\s*[\u2013\u2014-]\s*(\d{1,2})(?::00)?\s*u?"
+        r"[^\d]{0,25}?(\d+[.,]\d+)(?!\d)"
     )
     found: dict[int, float] = {}
     for m in pattern.finditer(text):
@@ -254,7 +260,7 @@ def _parse_selectra_hours(page: str) -> list[float] | None:
     return values
 
 
-def _selectra_day(day: date) -> list[float] | None:
+def _selectra_day(day: date, debug: bool = False) -> list[float] | None:
     url = SELECTRA_URL.format(day=day.isoformat())
     try:
         response = _get_with_retry(
@@ -267,7 +273,19 @@ def _selectra_day(day: date) -> list[float] | None:
     if response.status_code != 200:
         print(f"Selectra {day}: HTTP {response.status_code}", file=sys.stderr)
         return None
-    return _parse_selectra_hours(response.text)
+    values = _parse_selectra_hours(response.text)
+    if values is None and debug:
+        # Help adjusting the parser when Selectra changes its page.
+        text = _selectra_text(response.text)
+        hit = re.search(r"kWh|\u20ac", text)
+        pos = hit.start() if hit else 0
+        print(
+            f"Selectra {day}: HTTP 200 but no 24 hourly prices found "
+            f"(page {len(response.text)} bytes, text {len(text)} chars). "
+            f"Text start: {text[:200]!r} ... around first price: {text[max(0, pos - 150):pos + 350]!r}",
+            file=sys.stderr,
+        )
+    return values
 
 
 def _db_hourly_means(day: date) -> dict[int, float] | None:
@@ -300,7 +318,7 @@ def fetch_selectra_fallback(target_date: date) -> list[dict]:
     if _day_hours(target_date) != 24:
         print(f"{target_date}: fallback skipped (day with a clock change)", file=sys.stderr)
         return []
-    target = _selectra_day(target_date)
+    target = _selectra_day(target_date, debug=True)
     if target is None:
         print(f"{target_date}: fallback found no hourly prices at Selectra", file=sys.stderr)
         return []
